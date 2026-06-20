@@ -1,0 +1,1 @@
+{"vocab_size":256,"block_size":64,"n_layer":8,"n_head":4,"n_embd":128,"n_observer":4,"metric_rank":8}

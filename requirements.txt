@@ -1,0 +1,5 @@
+torch>=2.0
+numpy
+# optional, for the real corpus path:
+tiktoken
+datasets
