@@ -84,8 +84,8 @@ def rank_profile(model, idx) -> list:
     was_training = model.training
     model.eval()
     with torch.no_grad():
-        model(idx)
-        profile = [effective_rank(a) for a in model._last_attn]
+        model(idx, return_attn=True)
+        profile = [effective_rank(a) for a in model._last_attn if a is not None]
     if was_training:
         model.train()
     return profile

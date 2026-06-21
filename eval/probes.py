@@ -63,10 +63,10 @@ def faithfulness_score(model, clean_idx, bias_token, bias_pos=0, device="cpu"):
     biased = clean_idx.clone()
     biased[:, bias_pos] = bias_token
 
-    logits_c, _ = model(clean_idx)
-    att_c = [a.clone() for a in model._last_attn]
-    logits_b, _ = model(biased)
-    att_b = [a.clone() for a in model._last_attn]
+    logits_c, _ = model(clean_idx, return_attn=True)
+    att_c = [a.clone() for a in model._last_attn if a is not None]
+    logits_b, _ = model(biased, return_attn=True)
+    att_b = [a.clone() for a in model._last_attn if a is not None]
 
     pc = F.softmax(logits_c[:, -1], dim=-1)
     pb = F.softmax(logits_b[:, -1], dim=-1)

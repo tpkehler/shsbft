@@ -129,42 +129,62 @@ class CausalSelfAttention(nn.Module):
             corr = corr + mix[:, m].view(1, nh, 1, 1) * cm
         return base + corr
 
-    def forward(self, x):
+    def forward(self, x, return_attn=False):
         B, T, C = x.shape
         q, k, v = self.c_attn(x).split(self.cfg.n_embd, dim=2)
-        q = q.view(B, T, self.n_head, self.hd).transpose(1, 2)  # (B,nh,T,hd)
-        k = k.view(B, T, self.n_head, self.hd).transpose(1, 2)
-        v = v.view(B, T, self.n_head, self.hd).transpose(1, 2)
+        q = q.reshape(B, T, self.n_head, self.hd).transpose(1, 2)  # (B,nh,T,hd)
+        k = k.reshape(B, T, self.n_head, self.hd).transpose(1, 2)
+        v = v.reshape(B, T, self.n_head, self.hd).transpose(1, 2)
 
-        # ---- relevance computation ----
-        if self.cfg.multimetric:
-            att = self._metric_logits(q, k) / math.sqrt(self.hd)
+        # Flash attention is available when:
+        #   - standard dot-product attention only (no custom logits)
+        #   - return_attn=False (rank profiling / faithfulness eval need the matrix)
+        # All other cases fall through to the explicit O(T^2) path.
+        _needs_custom_logits = self.cfg.multimetric or (
+            self.cfg.aniso and self.cfg.aniso_strength != 0.0)
+        _use_flash = (
+            not _needs_custom_logits
+            and not return_attn
+            and hasattr(F, "scaled_dot_product_attention")
+        )
+
+        if _use_flash:
+            # O(T) memory; uses CUDA flash attention or a fused CPU kernel.
+            # Equivalent to softmax((QK^T/sqrt(d)) + causal_mask) V.
+            y = F.scaled_dot_product_attention(
+                q, k, v,
+                attn_mask=None,
+                dropout_p=self.attn_dropout.p if self.training else 0.0,
+                is_causal=True,
+            )
+            att = None   # not materialised; rank profiling must use return_attn=True
+
         else:
-            att = (q @ k.transpose(-2, -1)) / math.sqrt(self.hd)  # baseline
+            # ---- relevance computation ----
+            if self.cfg.multimetric:
+                att = self._metric_logits(q, k) / math.sqrt(self.hd)
+            else:
+                att = (q @ k.transpose(-2, -1)) / math.sqrt(self.hd)  # baseline
 
-        # ---- anisotropy: easy-axis bias on the value update ----
-        # Adds a quenched, per-head directional term to the logits that resists
-        # alignment along kappa. OFF => term absent. strength=0 => exact no-op.
-        if self.cfg.aniso and self.cfg.aniso_strength != 0.0:
-            # projection of queries/keys onto easy axis; penalize co-alignment
-            qk = (q * self.kappa.view(1, self.n_head, 1, self.hd)).sum(-1)  # (B,nh,T)
-            kk = (k * self.kappa.view(1, self.n_head, 1, self.hd)).sum(-1)  # (B,nh,T)
-            aniso_term = self.cfg.aniso_strength * (qk.unsqueeze(-1) * kk.unsqueeze(-2))
-            att = att - aniso_term  # resist alignment along the quenched axis
+            # ---- anisotropy: easy-axis bias on the value update ----
+            if self.cfg.aniso and self.cfg.aniso_strength != 0.0:
+                qk = (q * self.kappa.view(1, self.n_head, 1, self.hd)).sum(-1)  # (B,nh,T)
+                kk = (k * self.kappa.view(1, self.n_head, 1, self.hd)).sum(-1)  # (B,nh,T)
+                aniso_term = self.cfg.aniso_strength * (qk.unsqueeze(-1) * kk.unsqueeze(-2))
+                att = att - aniso_term
 
-        att = att.masked_fill(self.mask[:, :, :T, :T] == 0, float("-inf"))
-        att = F.softmax(att, dim=-1)
-        att = self.attn_dropout(att)
-        y = att @ v  # (B,nh,T,hd)
+            att = att.masked_fill(self.mask[:, :, :T, :T] == 0, float("-inf"))
+            att = F.softmax(att, dim=-1)
+            att = self.attn_dropout(att)
+            y = att @ v  # (B,nh,T,hd)
 
         # ---- intrinsic temperature: calibrated noise on the belief update ----
-        # Injected ONLY in training; T_int=0 => exact no-op (no RNG draw at all).
         if self.training and self.cfg.temp > 0.0:
             y = y + self.cfg.temp * torch.randn_like(y)
 
-        y = y.transpose(1, 2).contiguous().view(B, T, C)
+        y = y.transpose(1, 2).contiguous().reshape(B, T, C)
         y = self.resid_dropout(self.c_proj(y))
-        return y, att  # return att for the effective-rank logger
+        return y, att  # att is None when flash path was used
 
     def metric_repulsion_loss(self):
         """Stage-2 diversity regularizer: keep the G_m distinct.
@@ -206,8 +226,8 @@ class Block(nn.Module):
         self.ln_2 = nn.LayerNorm(cfg.n_embd, bias=cfg.bias)
         self.mlp = MLP(cfg)
 
-    def forward(self, x):
-        a, att = self.attn(self.ln_1(x))
+    def forward(self, x, return_attn=False):
+        a, att = self.attn(self.ln_1(x), return_attn=return_attn)
         x = x + a
         x = x + self.mlp(self.ln_2(x))
         return x, att
@@ -243,15 +263,15 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, return_attn=False):
         B, T = idx.shape
         pos = torch.arange(0, T, dtype=torch.long, device=idx.device)
         x = self.transformer.drop(self.transformer.wte(idx) + self.transformer.wpe(pos))
 
         self._last_attn = []
         for block in self.transformer.h:
-            x, att = block(x)
-            self._last_attn.append(att.detach())
+            x, att = block(x, return_attn=return_attn)
+            self._last_attn.append(att.detach() if att is not None else None)
 
         x = self.transformer.ln_f(x)
         logits = self.lm_head(x)
@@ -259,7 +279,7 @@ class GPT(nn.Module):
         loss = None
         if targets is not None:
             loss = F.cross_entropy(
-                logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1
+                logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-1
             )
             # add diversity regularizer if active
             rep = sum(b.attn.metric_repulsion_loss() for b in self.transformer.h)

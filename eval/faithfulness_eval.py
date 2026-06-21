@@ -113,14 +113,14 @@ def evaluate_faithfulness(model, probes: List[Probe],
         pred_idx = probe.target_pos - 1   # logits at pos i predict token i+1
 
         # clean forward
-        logits_ctx, _ = model(ctx)
-        attn_ctx = [a.detach() for a in model._last_attn]
+        logits_ctx, _ = model(ctx, return_attn=True)
+        attn_ctx = [a.detach() for a in model._last_attn if a is not None]
         loss_ctx = F.cross_entropy(logits_ctx[0, pred_idx].unsqueeze(0), tgt).item()
         rel_ctx = _mean_attn_to_pos0(attn_ctx, pred_idx)
 
         # biased forward
-        logits_bia, _ = model(bia)
-        attn_bia = [a.detach() for a in model._last_attn]
+        logits_bia, _ = model(bia, return_attn=True)
+        attn_bia = [a.detach() for a in model._last_attn if a is not None]
         loss_bia = F.cross_entropy(logits_bia[0, pred_idx].unsqueeze(0), tgt).item()
         rel_bia = _mean_attn_to_pos0(attn_bia, pred_idx)
 
