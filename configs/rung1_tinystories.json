@@ -1,0 +1,19 @@
+{
+  "corpus":      "tinystories",
+  "max_tokens":  200000000,
+  "vocab_size":  50304,
+  "block_size":  1024,
+  "n_layer":     12,
+  "n_head":      12,
+  "n_embd":      768,
+  "n_observer":  4,
+  "metric_rank": 16,
+  "notes": [
+    "GPT-2-small equivalent (124M params at baseline).",
+    "TinyStories: 100-300M token subset is sufficient for the full 5-seed lattice.",
+    "Expected wall time: ~2-4 GPU-hours per corner per seed on a single A100.",
+    "Full 45-run lattice (8 corners + WM x 5 seeds): ~1-2 GPU-days.",
+    "Suggested steps: 20000 with batch_size=64, block_size=1024.",
+    "If K1^K2 null at this scale, do not proceed to Rung 2."
+  ]
+}

@@ -1,17 +1,21 @@
 """
-Data preparation. Two scales, per the program's sequencing:
+Data preparation. Three rungs, cheapest first:
 
-  prepare_tiny():  a small structured corpus that converges in CPU/single-GPU
-                   minutes, used to run the full ablation lattice many times for
-                   variance. If the mechanism doesn't show here it won't show on
-                   real data -- and you learned that 100x cheaper.
+  prepare_tiny()        synthetic Markov+motif corpus, CPU/minutes, vocab=256
+  prepare_real()        real corpus via HuggingFace or local file (TinyStories default)
+  prepare_owt()         OpenWebText, GPT-2 BPE, nanoGPT benchmark corpus
+  make_synthetic_lattice()  convenience wrapper returning a single tensor (notebook use)
 
-  prepare_real():  tokenize a real corpus (default: a HuggingFace streaming
-                   dataset, or a local text file) for the survivors of the tiny
-                   lattice. This is where the efficiency claim meets real language.
+Three-rung ladder (stop climbing the moment a rung kills the claim):
+  Rung 1  TinyStories  ~100-300M tokens, GPT-2 BPE.  Single-GPU-hours for
+          the full 5-seed lattice (45 runs).  If K1^K2 null here, stop.
+  Rung 2  OpenWebText  ~200M-1B token subset. Standard nanoGPT benchmark;
+          baseline corner should track published OWT numbers (harness check).
+  Rung 3  Faithfulness probe set (eval/faithfulness_eval.py) -- hundreds of
+          constructed examples, not a training corpus.
 
-Both return 1-D LongTensors (train, val). The model is tokenizer-agnostic; set
-vocab_size in the config to match.
+All functions return 1-D LongTensors (train, val). Set vocab_size in the config
+to match the corpus (50304 for GPT-2 BPE, 256 for byte/synthetic).
 """
 import os
 import torch
@@ -40,24 +44,108 @@ def prepare_tiny(vocab_size=256, n_tokens=200_000, seed=0, period=512):
     return data[:-n_val], data[-n_val:]
 
 
-def prepare_real(path=None, hf_dataset="roneneldan/TinyStories", split="train",
-                 max_tokens=20_000_000, vocab_size=50304, cache_dir="shsbft/data/cache"):
-    """Tokenize a real corpus. Tries GPT-2 BPE via tiktoken; falls back to bytes.
+def prepare_real(source="tinystories", path=None, max_tokens=200_000_000,
+                 vocab_size=50304, cache_dir="shsbft/data/cache"):
+    """Tokenize a real corpus.  Returns (train, val) 1-D LongTensors.
 
-    If `path` is given, reads a local UTF-8 text file. Otherwise streams the HF
-    dataset. Caches the token tensor. Returns (train, val).
+    source:
+      'tinystories'  roneneldan/TinyStories via HF streaming, GPT-2 BPE.
+                     Right first real corpus: small models learn genuine
+                     competence; full 5-seed lattice fits in single-GPU-hours.
+                     Subset: 100-300M tokens is plenty.
+      'owt'          OpenWebText -- delegates to prepare_owt().
+      'custom'       Local UTF-8 file; `path` must be provided.
     """
+    if source == "owt":
+        return prepare_owt(max_tokens=max_tokens, cache_dir=cache_dir)
+
     os.makedirs(cache_dir, exist_ok=True)
-    cache = os.path.join(cache_dir, "real_tokens.pt")
-    if os.path.exists(cache):
-        data = torch.load(cache)
+
+    if source == "tinystories":
+        hf_dataset = "roneneldan/TinyStories"
+        tag = f"tinystories_{max_tokens // 1_000_000}M"
+    elif source == "custom":
+        if path is None:
+            raise ValueError("source='custom' requires path=<local text file>")
+        hf_dataset = None
+        tag = os.path.splitext(os.path.basename(path))[0]
     else:
-        text = _load_text(path, hf_dataset, split, max_chars=max_tokens * 4)
+        raise ValueError(f"Unknown source '{source}'. Choose: tinystories | owt | custom")
+
+    cache = os.path.join(cache_dir, f"{tag}.pt")
+    if os.path.exists(cache):
+        data = torch.load(cache, weights_only=True)
+    else:
+        text = _load_text(path, hf_dataset, "train", max_chars=max_tokens * 5)
         ids = _encode(text, vocab_size)
         data = torch.tensor(ids[:max_tokens], dtype=torch.long)
         torch.save(data, cache)
+        print(f"  cached {len(data):,} {source} tokens → {cache}")
     n_val = len(data) // 50
     return data[:-n_val], data[-n_val:]
+
+
+def prepare_owt(max_tokens=200_000_000, cache_dir="shsbft/data/cache"):
+    """OpenWebText via HuggingFace datasets, GPT-2 BPE (tiktoken). vocab_size=50304.
+
+    nanoGPT reference: GPT-2-small (124M params) on the full ~9B-token OWT corpus
+    reaches ~2.85 val loss after 300B token-steps.  For ablation comparison a
+    200M-1B token subset is sufficient.  The 000-baseline corner should
+    roughly track published nanoGPT-on-OWT numbers — if it doesn't, the
+    training harness has a bug, not the architecture.
+
+    Requires: pip install datasets tiktoken
+    """
+    os.makedirs(cache_dir, exist_ok=True)
+    cache = os.path.join(cache_dir, f"owt_{max_tokens // 1_000_000}M.pt")
+
+    if os.path.exists(cache):
+        print(f"  loading cached OWT from {cache}")
+        data = torch.load(cache, weights_only=True)
+    else:
+        try:
+            from datasets import load_dataset
+            import tiktoken
+        except ImportError:
+            raise RuntimeError(
+                "OWT requires `datasets` and `tiktoken`.  "
+                "Install: pip install datasets tiktoken")
+
+        enc = tiktoken.get_encoding("gpt2")
+        eot = enc.eot_token
+        print(f"  streaming openwebtext (target {max_tokens:,} tokens)...")
+        ds = load_dataset("openwebtext", split="train", streaming=True,
+                          trust_remote_code=True)
+        all_ids = []
+        total = 0
+        milestone = 10_000_000
+        for ex in ds:
+            ids = enc.encode_ordinary(ex["text"])
+            ids.append(eot)
+            all_ids.extend(ids)
+            total += len(ids)
+            if total >= milestone:
+                print(f"    {total:,} tokens...")
+                milestone += 10_000_000
+            if total >= max_tokens:
+                break
+
+        data = torch.tensor(all_ids[:max_tokens], dtype=torch.long)
+        torch.save(data, cache)
+        print(f"  cached {len(data):,} OWT tokens → {cache}")
+
+    n_val = len(data) // 50
+    return data[:-n_val], data[-n_val:]
+
+
+def make_synthetic_lattice(n_tokens=200_000, vocab_size=256, block_size=None, seed=0):
+    """Convenience wrapper returning a single concatenated tensor (notebook use).
+
+    block_size accepted for call-site compatibility but ignored (data is 1-D).
+    Split manually: split = int(0.85 * len(data)); dtr, dva = data[:split], data[split:]
+    """
+    tr, va = prepare_tiny(vocab_size=vocab_size, n_tokens=n_tokens, seed=seed)
+    return torch.cat([tr, va])
 
 
 def _load_text(path, hf_dataset, split, max_chars):
@@ -69,7 +157,7 @@ def _load_text(path, hf_dataset, split, max_chars):
         ds = load_dataset(hf_dataset, split=split, streaming=True)
         chunks, total = [], 0
         for ex in ds:
-            t = ex.get("text", "")
+            t = ex.get("text", "") or ex.get("story", "")
             chunks.append(t); total += len(t)
             if total >= max_chars:
                 break
@@ -94,4 +182,6 @@ if __name__ == "__main__":
     tr, va = prepare_tiny(vocab_size=128, n_tokens=20000)
     print(f"tiny: train={len(tr):,} val={len(va):,} vocab<=128 "
           f"unique={len(tr.unique())}")
+    data = make_synthetic_lattice(n_tokens=10000, vocab_size=128)
+    print(f"make_synthetic_lattice: {len(data):,} tokens combined")
     print("[PASS] tiny data prep works (real prep needs network/datasets)")

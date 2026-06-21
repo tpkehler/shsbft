@@ -1,0 +1,19 @@
+{
+  "corpus":      "owt",
+  "max_tokens":  500000000,
+  "vocab_size":  50304,
+  "block_size":  1024,
+  "n_layer":     12,
+  "n_head":      12,
+  "n_embd":      768,
+  "n_observer":  4,
+  "metric_rank": 16,
+  "notes": [
+    "Same architecture as Rung 1; corpus swap only.",
+    "OpenWebText ~9B tokens total; 500M subset used here.",
+    "nanoGPT reference: GPT-2-small on full OWT ~2.85 val loss after 300B token-steps.",
+    "Sanity check: 000-baseline corner should track published nanoGPT-on-OWT curves.",
+    "Discrepancy between 000-baseline and nanoGPT curve = harness bug, not architecture.",
+    "Rung 2 is only run if Rung 1 clears K1^K2 simultaneously."
+  ]
+}
