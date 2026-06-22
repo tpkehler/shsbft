@@ -90,9 +90,11 @@ def stage_rank(args, cfg, dtr, dva):
     base = make_cfg(cfg, dict(temp=0.0))
     tempd = make_cfg(cfg, dict(temp=0.02))
     lb = train_one(base, dtr, dva, seed=0, steps=args.steps, batch_size=args.batch_size,
-                   eval_interval=args.steps, device=args.device)
+                   eval_interval=args.steps, device=args.device,
+                   dtype=args.dtype, grad_accum=args.grad_accum)
     lt = train_one(tempd, dtr, dva, seed=0, steps=args.steps, batch_size=args.batch_size,
-                   eval_interval=args.steps, device=args.device)
+                   eval_interval=args.steps, device=args.device,
+                   dtype=args.dtype, grad_accum=args.grad_accum)
     rb = lb["history"][-1]["rank_profile"]
     rt = lt["history"][-1]["rank_profile"]
     print(f"  baseline   rank-by-depth: {[round(x,2) for x in rb]}")
@@ -108,7 +110,7 @@ def stage_lattice(args, cfg, dtr, dva):
     print("\n=== STAGE 2: parameter-matched ablation lattice (K1/K2) ===")
     res = run_lattice(cfg, dtr, dva, seeds=args.seeds, steps=args.steps,
                       batch_size=args.batch_size, eval_interval=max(args.steps//4,1),
-                      device=args.device)
+                      device=args.device, dtype=args.dtype, grad_accum=args.grad_accum)
     summary = summarize(res)
     for name, row in summary["table"].items():
         print(f"  {name:20s} params={row['params']:>9,d}  "
@@ -126,9 +128,11 @@ def stage_diversity(args, cfg, dtr, dva):
     free = make_cfg(cfg, dict(multimetric=True, metric_repulsion=0.0))
     reg  = make_cfg(cfg, dict(multimetric=True, metric_repulsion=1.0))
     lf = train_one(free, dtr, dva, seed=0, steps=args.steps, batch_size=args.batch_size,
-                   eval_interval=args.steps, device=args.device)
+                   eval_interval=args.steps, device=args.device,
+                   dtype=args.dtype, grad_accum=args.grad_accum)
     lr = train_one(reg, dtr, dva, seed=0, steps=args.steps, batch_size=args.batch_size,
-                   eval_interval=args.steps, device=args.device)
+                   eval_interval=args.steps, device=args.device,
+                   dtype=args.dtype, grad_accum=args.grad_accum)
     # need the trained models for diversity; retrain quickly returning model is heavy,
     # so we report final loss and note diversity must be read from a returned model
     print(f"  free      final val={lf['history'][-1]['val_loss']:.3f}")
@@ -143,7 +147,8 @@ def stage_aniso(args, cfg, dtr, dva):
     print("\n=== STAGE 4: anisotropy sweep (K4) ===")
     strengths = [0.0, 0.02, 0.05, 0.1, 0.2, 0.5]
     sweep = run_aniso_sweep(cfg, dtr, dva, strengths=strengths, seeds=args.seeds,
-                            steps=args.steps, batch_size=args.batch_size, device=args.device)
+                            steps=args.steps, batch_size=args.batch_size, device=args.device,
+                            dtype=args.dtype, grad_accum=args.grad_accum)
     best = min(sweep.items(), key=lambda kv: kv[1][0])
     for s, (m, sd) in sweep.items():
         mark = "  <- best" if s == best[0] else ""
@@ -183,7 +188,7 @@ def stage_faithfulness(args, cfg, dtr, dva):
         print(f"  training {name} for {args.steps} steps...")
         log = train_one(c, dtr, dva, seed=0, steps=args.steps,
                         batch_size=args.batch_size, eval_interval=args.steps,
-                        device=args.device)
+                        device=args.device, dtype=args.dtype, grad_accum=args.grad_accum)
         # rebuild model for faithfulness eval (train_one doesn't return the model)
         m = GPT(c)
         models[name] = m
@@ -228,6 +233,12 @@ def main():
     p.add_argument("--max_tokens", type=int, default=200_000_000,
                    help="Token cap for real corpora.  Default 200M.")
     p.add_argument("--device", default="cpu")
+    p.add_argument("--dtype", default="bfloat16", choices=["float32", "bfloat16"],
+                   help="bfloat16 enables autocast on CUDA (~2x speed/memory). "
+                        "Silently ignored on CPU/MPS.")
+    p.add_argument("--grad_accum", type=int, default=1,
+                   help="Gradient accumulation steps. Effective batch = "
+                        "batch_size * grad_accum.")
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--batch_size", type=int, default=16)
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])

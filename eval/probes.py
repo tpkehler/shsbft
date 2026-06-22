@@ -87,7 +87,7 @@ def faithfulness_score(model, clean_idx, bias_token, bias_pos=0, device="cpu"):
 
 
 def run_aniso_sweep(base_cfg, data_train, data_val, *, strengths, seeds, steps,
-                    batch_size, device="cpu"):
+                    batch_size, device="cpu", **kw):
     """K4: sweep anisotropy strength; return {strength: (val_mean, val_std)}.
 
     Capacity theory predicts a U-shaped curve: an interior optimum. A monotone
@@ -101,7 +101,7 @@ def run_aniso_sweep(base_cfg, data_train, data_val, *, strengths, seeds, steps,
         cfg.aniso_strength = s
         logs = run_multiseed(cfg, data_train, data_val, seeds=seeds, steps=steps,
                              batch_size=batch_size, device=device,
-                             eval_interval=max(steps, 1))
+                             eval_interval=max(steps, 1), **kw)
         finals = torch.tensor([lg["history"][-1]["val_loss"] for lg in logs])
         out[s] = (float(finals.mean()), float(finals.std(unbiased=False)))
     return out

@@ -49,18 +49,32 @@ def get_batch(data, block_size, batch_size, device):
 
 def train_one(cfg: GPTConfig, data_train, data_val, *, seed, steps, batch_size,
               lr=3e-3, weight_decay=0.1, eval_interval=50, device="cpu",
-              rank_at_eval=True):
-    """Train a single (config, seed). Returns a log dict."""
+              rank_at_eval=True, dtype="bfloat16", grad_accum=1):
+    """Train a single (config, seed). Returns a log dict.
+
+    dtype       : "bfloat16" enables torch.autocast (CUDA only; silently
+                  ignored on CPU/MPS where it would do harm).  Default bfloat16
+                  because on A100 it gives ~2x speed + ~2x memory savings with
+                  no quality loss.
+    grad_accum  : gradient accumulation steps.  Effective batch =
+                  batch_size * grad_accum.  tokens_per_step and flop tracking
+                  are scaled accordingly so the loss-vs-compute axis is honest.
+    """
     torch.manual_seed(seed)
     model = GPT(cfg).to(device)
     groups = model.param_groups(weight_decay, lr)
     opt = torch.optim.AdamW(groups, betas=(0.9, 0.95))
 
     fpt = flops_per_token(cfg)
-    tokens_per_step = batch_size * cfg.block_size
+    tokens_per_step = batch_size * cfg.block_size * grad_accum  # effective batch
+
+    # bfloat16 autocast: only meaningful on CUDA; skip silently elsewhere
+    _device_type = "cuda" if device.startswith("cuda") else "cpu"
+    _use_amp = (dtype == "bfloat16" and _device_type == "cuda")
 
     log = {"cfg": asdict(cfg), "seed": seed, "params": model.num_params(),
-           "flops_per_token": fpt, "history": []}
+           "flops_per_token": fpt, "grad_accum": grad_accum,
+           "dtype": dtype, "history": []}
 
     model.train()
     t0 = time.time()
@@ -68,10 +82,12 @@ def train_one(cfg: GPTConfig, data_train, data_val, *, seed, steps, batch_size,
         if step % eval_interval == 0:
             model.eval()
             with torch.no_grad():
-                vx, vy = get_batch(data_val, cfg.block_size, batch_size, device)
-                _, vloss = model(vx, vy)
-                tx, ty = get_batch(data_train, cfg.block_size, batch_size, device)
-                _, tloss = model(tx, ty)
+                with torch.autocast(device_type=_device_type,
+                                    dtype=torch.bfloat16, enabled=_use_amp):
+                    vx, vy = get_batch(data_val, cfg.block_size, batch_size, device)
+                    _, vloss = model(vx, vy)
+                    tx, ty = get_batch(data_train, cfg.block_size, batch_size, device)
+                    _, tloss = model(tx, ty)
             tokens_seen = step * tokens_per_step
             entry = {
                 "step": step,
@@ -87,10 +103,14 @@ def train_one(cfg: GPTConfig, data_train, data_val, *, seed, steps, batch_size,
 
         if step == steps:
             break
-        xb, yb = get_batch(data_train, cfg.block_size, batch_size, device)
-        _, loss = model(xb, yb)
+
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        for _micro in range(grad_accum):
+            xb, yb = get_batch(data_train, cfg.block_size, batch_size, device)
+            with torch.autocast(device_type=_device_type,
+                                dtype=torch.bfloat16, enabled=_use_amp):
+                _, loss = model(xb, yb)
+            (loss / grad_accum).backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
 
