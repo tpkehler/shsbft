@@ -83,8 +83,14 @@ def rank_profile(model, idx) -> list:
     """
     was_training = model.training
     model.eval()
+    # Use a single sample: rank profile is a model property, not batch-dependent.
+    # This avoids materialising 12 × (B, nh, T, T) att tensors in float32 at eval.
+    single = idx[:1]
+    device_type = "cuda" if single.device.type == "cuda" else "cpu"
     with torch.no_grad():
-        model(idx, return_attn=True)
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16,
+                            enabled=(single.device.type == "cuda")):
+            model(single, return_attn=True)
         profile = [effective_rank(a) for a in model._last_attn if a is not None]
     if was_training:
         model.train()
