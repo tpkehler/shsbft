@@ -81,12 +81,15 @@ def train_one(cfg: GPTConfig, data_train, data_val, *, seed, steps, batch_size,
     for step in range(steps + 1):
         if step % eval_interval == 0:
             model.eval()
+            # Cap eval batch at 8: cross_entropy materialises logits in float32
+            # internally; at batch=32, block=1024, vocab=50304 that is 6 GB.
+            _eval_bs = min(batch_size, 8)
             with torch.no_grad():
                 with torch.autocast(device_type=_device_type,
                                     dtype=torch.bfloat16, enabled=_use_amp):
-                    vx, vy = get_batch(data_val, cfg.block_size, batch_size, device)
+                    vx, vy = get_batch(data_val, cfg.block_size, _eval_bs, device)
                     _, vloss = model(vx, vy)
-                    tx, ty = get_batch(data_train, cfg.block_size, batch_size, device)
+                    tx, ty = get_batch(data_train, cfg.block_size, _eval_bs, device)
                     _, tloss = model(tx, ty)
             tokens_seen = step * tokens_per_step
             entry = {
@@ -115,12 +118,21 @@ def train_one(cfg: GPTConfig, data_train, data_val, *, seed, steps, batch_size,
         opt.step()
 
     log["wall_time_s"] = time.time() - t0
+    # Release CUDA allocator cache so fragmentation doesn't accumulate across
+    # the 45 train_one calls in the full lattice.
+    if _device_type == "cuda":
+        torch.cuda.empty_cache()
     return log
 
 
 def run_multiseed(cfg, data_train, data_val, *, seeds, **kw):
     """Train across seeds; return list of logs. Variance analysis lives downstream."""
-    return [train_one(cfg, data_train, data_val, seed=s, **kw) for s in seeds]
+    logs = []
+    for s in seeds:
+        logs.append(train_one(cfg, data_train, data_val, seed=s, **kw))
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return logs
 
 
 if __name__ == "__main__":
