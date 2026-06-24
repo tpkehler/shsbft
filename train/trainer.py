@@ -11,6 +11,7 @@ structure, not from spending the extra parameters the ordinary way.
 This file RUNS on CPU for smoke tests; real training is the same code on GPU.
 """
 import copy
+import gc
 import json
 import math
 import time
@@ -118,8 +119,11 @@ def train_one(cfg: GPTConfig, data_train, data_val, *, seed, steps, batch_size,
         opt.step()
 
     log["wall_time_s"] = time.time() - t0
-    # Release CUDA allocator cache so fragmentation doesn't accumulate across
-    # the 45 train_one calls in the full lattice.
+    # Explicitly free model + optimizer so Python GC doesn't leave ~1.25 GB of
+    # zombie tensors per run on the GPU. Without this, 25+ completed runs can
+    # accumulate >30 GB of unreleased CUDA memory across the 45-run lattice.
+    del opt, model
+    gc.collect()
     if _device_type == "cuda":
         torch.cuda.empty_cache()
     return log
